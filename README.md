@@ -1,10 +1,20 @@
 <p align="center">
-  <img alt="Pi Auto Mode logo" src="./logo.svg" width="128">
+  <img src="./logo.svg" width="120" alt="Pi Auto Mode logo">
 </p>
 
-# Auto Mode Extension
+<h1 align="center">Auto Mode Extension</h1>
 
-Classifier-gated tool execution for pi. Every tool call flows through deterministic checks before touching the AI classifier:
+<p align="center">
+  <b>Classifier-gated tool execution for pi.</b><br>
+  Deterministic safety checks · AI classification for ambiguous actions · Interactive safeguards
+</p>
+
+<p align="center">
+  <img alt="Version 0.3.1 beta" src="https://img.shields.io/badge/version-0.3.1--beta-orange">
+  <img alt="Pi extension" src="https://img.shields.io/badge/Pi-extension-blue">
+</p>
+
+Every tool call flows through deterministic checks before touching the AI classifier:
 
 - **Tier 1 (Deterministic Allow — 0 ms):** `read`, `grep`, `find`, `ls`, plus narrow read-only `bash` commands, check-only linters/typecheckers (`tsc --noEmit`, `cargo check`, `go vet`, `eslint`, `ruff check`, `mypy`, `pyright`), and safe local `mkdir` (or custom `alwaysAllow` rules in `~/.pi/agent/auto-mode.json`). Rules granting arbitrary code execution are dropped automatically.
 - **Tier 2 (Deterministic Allow — 0 ms):** `edit` and `write` inside the working directory, except `.git` and protected config/credential files.
@@ -13,6 +23,7 @@ Classifier-gated tool execution for pi. Every tool call flows through determinis
 
 ## Usage
 
+- Install from GitHub with `pi install git:github.com/akaDeyve/pi-auto-mode`
 - `/auto` or `Ctrl+Alt+A` — Toggle auto mode
 - `/classifier` — Pick the classifier model
 - `--auto` — Enable auto mode for one run
