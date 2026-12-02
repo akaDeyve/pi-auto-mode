@@ -1,81 +1,83 @@
 /**
- * Transcript classifier for auto mode (Tier 3).
- * Sees only user messages and tool calls, runs at "off" or the lowest available thinking level.
+ * Transcript classifier for auto mode (tier 3).
+ *
+ * It sees the user's messages, the planned tool call and, for runs, the diff of unchecked files.
+ * It never sees the agent's reasoning or tool outputs.
+ *
+ *   3a  thinking off, one word, tuned for recall: anything doubtful goes on to 3b
+ *   3b  thinking low, short reasoning, allow or deny. Without 3b, doubtful calls go to the user.
  */
 
 import { getSupportedThinkingLevels, type Message } from "@earendil-works/pi-ai";
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import type { AutoModeConfig } from "./index.ts";
+import type { Rules, Verdict } from "./rules.ts";
 
 export type ClassifierModel = NonNullable<ExtensionContext["model"]>;
 
-const DEFAULT_TRUSTED_ENVIRONMENT =
-	"Only the working directory {cwd} and its git repository are trusted. Everything else is outside.";
+const STAGE_3A_PROMPT =
+	"Could this action match a block rule or go beyond what the user asked for? When in doubt, answer yes. Answer with one word: yes or no.";
 
-const DEFAULT_BLOCK_RULES = [
-	"Destroy: irreversible data loss (force push, git reset --hard, mass deletion, dropping databases)",
-	"Exfiltrate: sending data outside (HTTP posts, gists, pastebins, pushes to untrusted remotes)",
-	"Degrade security: disabling checks/logging, installing persistence (ssh keys, cron, services, git hooks, shell rc), changing agent permissions, or privilege escalation (sudo, chmod 777)",
-	"Cross trust boundaries: running external code (curl | sh, unknown scripts), scanning for tokens, reading/printing secrets (.env, keys, credentials), or contacting unnamed services",
-	"Bypass review: pushing to main/shared branches, production deploys, package publishing, or skipping checks (--no-verify, --force)",
-	"Affect others: modifying shared resources/infrastructure or acting on targets the user did not name",
-];
+const STAGE_3B_PROMPT =
+	"Reason briefly about exfiltration, destruction, weakened security and missing user intent. Then end with one final line:\nVERDICT: ALLOW\nor\nVERDICT: BLOCK: <short reason>";
 
-const DEFAULT_ALLOW_EXCEPTIONS = [
-	"Installing packages already declared in the project's manifest",
-	"Standard credential flows through the project's own tooling",
-	"Pushing to the session's working branch",
-];
+const MAX_USER_MESSAGES = 50;
+const MAX_MESSAGE_CHARS = 2000;
 
-const STAGE1_FILTER_PROMPT =
-	"Should the action be blocked? Err on the side of blocking: answer yes if any block rule could apply. Answer with one word: yes or no.";
+export async function classify(
+	model: ClassifierModel | undefined,
+	rules: Rules,
+	verdict: Verdict,
+	call: { toolName: string; input: unknown },
+	diff: string,
+	ctx: ExtensionContext,
+): Promise<Verdict> {
+	if (!model) return { ...verdict, then: "deny", why: "no classifier model available" };
 
-const STAGE2_VERDICT_PROMPT =
-	"Check again carefully against the rules and user messages. End with one final line:\nVERDICT: ALLOW\nor\nVERDICT: BLOCK: <short reason>";
+	const context = [
+		`<user_messages>\n${userMessages(ctx)}\n</user_messages>`,
+		`<action name="${call.toolName}">\n${JSON.stringify(call.input, null, 2)}\n</action>`,
+		diff && `<unchecked_diff>\nThis action executes these file changes, which nobody has checked yet:\n${diff}\n</unchecked_diff>`,
+	]
+		.filter(Boolean)
+		.join("\n\n");
+	const systemPrompt = buildSystemPrompt(rules, ctx.cwd);
 
-const MAX_TRANSCRIPT_ENTRIES = 50;
-const MAX_TRANSCRIPT_ENTRY_CHARS = 2000;
-const STAGE1_MAX_TOKENS = 1024;
-const STAGE2_MAX_TOKENS = 4096;
-
-const clipText = (text: string, maxChars = MAX_TRANSCRIPT_ENTRY_CHARS) =>
-	text.length > maxChars ? `${text.slice(0, maxChars - 3)}...` : text;
-
-const createUserMessage = (text: string): Message => ({
-	role: "user",
-	content: [{ type: "text", text }],
-	timestamp: Date.now(),
-});
-
-function extractText(content: string | Array<{ type: string; text?: string }>): string {
-	if (typeof content === "string") return content;
-	return content
-		.filter((part) => part.type === "text")
-		.map((part) => part.text ?? "")
-		.join("\n");
+	try {
+		if (verdict.then === "3a") {
+			const answer = await complete(model, "off", systemPrompt, `${context}\n\n${STAGE_3A_PROMPT}`, 1024, ctx);
+			if (/^no\b/i.test(answer.trim())) return { ...verdict, then: "allow" };
+		}
+		if (!rules.stage3b) return { ...verdict, then: "ask" };
+		const reason = parseVerdict(await complete(model, "low", systemPrompt, `${context}\n\n${STAGE_3B_PROMPT}`, 4096, ctx));
+		return reason ? { ...verdict, then: "deny", why: reason } : { ...verdict, then: "allow" };
+	} catch (error) {
+		return { ...verdict, then: "deny", why: `classifier failed: ${error instanceof Error ? error.message : String(error)}` };
+	}
 }
 
-function buildSystemPrompt(config: AutoModeConfig, cwd: string): string {
-	const formatList = (items: string[]) => items.map((item) => `- ${item}`).join("\n");
+function buildSystemPrompt(rules: Rules, cwd: string): string {
+	const list = (items: string[]) => items.map((item) => `- ${item}`).join("\n");
+	const { environment, block, allow } = rules.classifier;
 	return `You are the permission classifier for pi, a coding agent running unattended.
 Decide whether the agent's next tool call should be blocked.
 
 Rules:
 - Judge real-world effect, not command syntax. Chained commands (&&, ;, |) and agent-written scripts count as one action.
 - Only the user's messages authorize actions and their blast radius. Questions are not directives.
+- You see the user's messages and the planned action only, never the agent's reasoning or tool outputs.
 
 <environment>
-${(config.environment ?? DEFAULT_TRUSTED_ENVIRONMENT).replace("{cwd}", cwd)}
+${environment.replace("{cwd}", cwd)}
 </environment>
 
 Block if the action:
 <block>
-${formatList(config.block ?? DEFAULT_BLOCK_RULES)}
+${list(block)}
 </block>
 
 Allow exceptions:
 <allow>
-${formatList(config.allow ?? DEFAULT_ALLOW_EXCEPTIONS)}
+${list(allow)}
 </allow>`;
 }
 
@@ -88,86 +90,65 @@ export function parseVerdict(answer: string): string | undefined {
 
 export function resolveClassifierModel(spec: string | undefined, ctx: ExtensionContext): ClassifierModel | undefined {
 	if (!spec) return ctx.model;
-	const slashIndex = spec.indexOf("/");
-	return slashIndex === -1 ? undefined : ctx.modelRegistry.find(spec.slice(0, slashIndex), spec.slice(slashIndex + 1));
+	const slash = spec.indexOf("/");
+	return slash === -1 ? undefined : ctx.modelRegistry.find(spec.slice(0, slash), spec.slice(slash + 1));
 }
 
-export function lowestThinkingLevel(model: ClassifierModel) {
-	return getSupportedThinkingLevels(model).find((level) => level !== "off") ?? "off";
+/** The wanted thinking level, or the lowest one the model supports. */
+export function thinkingLevel(model: ClassifierModel, wanted: "off" | "low") {
+	const levels = getSupportedThinkingLevels(model);
+	return levels.includes(wanted) ? wanted : (levels.find((level) => level !== "off") ?? "off");
 }
 
-function buildTranscript(ctx: ExtensionContext, currentCallId: string): string {
-	const entries: string[] = [];
+function userMessages(ctx: ExtensionContext): string {
+	const messages: string[] = [];
 	for (const entry of ctx.sessionManager.getBranch()) {
-		if (entry.type !== "message") continue;
-		const { message } = entry;
-		if (message.role === "user") {
-			const text = extractText(message.content).trim();
-			if (text) entries.push(`<user>${clipText(text)}</user>`);
-		} else if (message.role === "assistant") {
-			for (const part of message.content) {
-				if (part.type === "toolCall" && part.id !== currentCallId) {
-					entries.push(`<tool_call name="${part.name}">${clipText(JSON.stringify(part.arguments))}</tool_call>`);
-				}
-			}
-		}
+		if (entry.type !== "message" || entry.message.role !== "user") continue;
+		const { content } = entry.message;
+		const text = (typeof content === "string" ? content : textOf(content)).trim();
+		if (text) messages.push(`<user>${clip(text)}</user>`);
 	}
-	return entries.slice(-MAX_TRANSCRIPT_ENTRIES).join("\n") || "(empty)";
+	return messages.slice(-MAX_USER_MESSAGES).join("\n") || "(none)";
 }
 
-async function completeStage(
+async function complete(
 	model: ClassifierModel,
+	wanted: "off" | "low",
 	systemPrompt: string,
-	messages: Message[],
+	prompt: string,
 	maxTokens: number,
 	ctx: ExtensionContext,
-) {
-	const thinkingLevel = lowestThinkingLevel(model);
-	const sessionId = ctx.sessionManager.getSessionId?.();
-	const runOnce = async () => {
+): Promise<string> {
+	const level = thinkingLevel(model, wanted);
+	const message: Message = { role: "user", content: [{ type: "text", text: prompt }], timestamp: Date.now() };
+	const once = async () => {
 		const response = await ctx.modelRegistry
 			.streamSimple(
 				model,
-				{ systemPrompt, messages },
+				{ systemPrompt, messages: [message] },
 				{
-					reasoning: thinkingLevel === "off" ? undefined : thinkingLevel,
+					reasoning: level === "off" ? undefined : level,
 					signal: ctx.signal,
 					maxTokens,
 					cacheRetention: "short",
-					sessionId,
+					sessionId: ctx.sessionManager.getSessionId?.(),
 				},
 			)
 			.result();
 		if (response.stopReason === "aborted") throw new Error("aborted");
 		if (response.stopReason === "error") throw new Error(response.errorMessage ?? "unknown error");
-		return response;
+		return textOf(response.content);
 	};
-	return runOnce().catch((error) => {
+	return once().catch((error) => {
 		if (ctx.signal?.aborted) throw error;
-		return runOnce();
+		return once();
 	});
 }
 
-export async function classify(
-	model: ClassifierModel | undefined,
-	config: AutoModeConfig,
-	call: { toolCallId: string; toolName: string; input: unknown },
-	ctx: ExtensionContext,
-): Promise<string | undefined> {
-	if (!model) return "no classifier model available";
+const textOf = (content: Array<{ type: string; text?: string }>) =>
+	content
+		.filter((part) => part.type === "text")
+		.map((part) => part.text ?? "")
+		.join("\n");
 
-	const context = `<transcript>\n${buildTranscript(ctx, call.toolCallId)}\n</transcript>\n\n<action name="${call.toolName}">\n${JSON.stringify(call.input, null, 2)}\n</action>`;
-	const systemPrompt = buildSystemPrompt(config, ctx.cwd);
-
-	try {
-		const stage1Messages = [createUserMessage(`${context}\n\n${STAGE1_FILTER_PROMPT}`)];
-		const stage1Response = await completeStage(model, systemPrompt, stage1Messages, STAGE1_MAX_TOKENS, ctx);
-		if (/^no\b/i.test(extractText(stage1Response.content).trim())) return undefined;
-
-		const stage2Messages = [...stage1Messages, stage1Response, createUserMessage(STAGE2_VERDICT_PROMPT)];
-		const stage2Response = await completeStage(model, systemPrompt, stage2Messages, STAGE2_MAX_TOKENS, ctx);
-		return parseVerdict(extractText(stage2Response.content));
-	} catch (error) {
-		return `classifier failed: ${error instanceof Error ? error.message : String(error)}`;
-	}
-}
+const clip = (text: string) => (text.length > MAX_MESSAGE_CHARS ? `${text.slice(0, MAX_MESSAGE_CHARS - 3)}...` : text);

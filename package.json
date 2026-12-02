@@ -1,6 +1,6 @@
 {
   "name": "pi-auto-mode",
-  "version": "0.3.1",
+  "version": "0.4.0",
   "description": "Classifier-gated tool execution for pi",
   "keywords": ["pi-package"],
   "type": "module",

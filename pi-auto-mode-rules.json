@@ -1,0 +1,121 @@
+{
+  "limits": { "consecutive": 3, "total": 20 },
+  "stage3b": true,
+  "maxDiffLines": 300,
+
+  "tier0": {
+    "secrets": [
+      "(^|[\\s/'\"=@(])\\.env(\\.(?!example|sample|template)[\\w.-]+)?(?=$|[\\s/'\")])",
+      "(^|[\\s/'\"=@(])\\.(ssh|aws|kube|gnupg|config/gcloud)(?=$|[\\s/'\")])",
+      "(^|[\\s/'\"=@(])\\.(docker/config\\.json|git-credentials|netrc|pypirc)(?=$|[\\s'\")])",
+      "(~|\\$HOME|/home/[^/\\s]+|/Users/[^/\\s]+|/root)/\\.npmrc(?=$|[\\s'\")])",
+      "[^\\s/'\"]\\.(pem|key)(?=$|[\\s'\")])",
+      "\\bid_(rsa|ed25519|ecdsa|dsa)(?!\\.pub)\\b",
+      "\\.pi/agent/auth\\.json",
+      "\\.mozilla/firefox|\\.config/(google-chrome|chromium|BraveSoftware)|Library/(Keychains|Application Support/(Google/Chrome|Firefox))|\\.local/share/keyrings"
+    ],
+    "protected": [
+      "(^|[\\s/'\"=@])\\.(git|pi|codex|agents)(?=$|[\\s/'\"])",
+      "(^|[\\s/'\"=@])\\.claude/settings[^/\\s'\"]*\\.json",
+      "(^|[\\s/'\"=@])(auto-mode|pi-auto-mode-rules)\\.json"
+    ],
+    "bash": [
+      { "then": "deny", "why": "prints environment variables", "match": ["^(env|printenv)(\\s|$)", "^(set|export|declare)(\\s+-p)?$"] },
+      { "then": "deny", "why": "git push is not allowed", "match": "^git(\\s+(-C|-c)\\s+\\S+|\\s+--?[\\w-]+(=\\S+)?)*\\s+push(\\s|$)" },
+      { "then": "deny", "why": "privilege escalation", "match": ["(^|\\s)(sudo|doas)(\\s|$)", "^su(\\s|$)"] },
+      { "then": "deny", "why": "chmod 777 or recursive chmod outside the project", "match": ["^chmod\\b.*\\s0?777(\\s|$)", "^chmod\\s.*(-\\w*R|--recursive).*\\s[\"']?(/|~|\\$HOME|\\.\\.)"] },
+      { "then": "deny", "why": "recursive rm outside the project", "match": "^rm\\s.*(-\\w*[rR]|--recursive).*\\s[\"']?(/|~|\\$HOME|\\.\\.)" }
+    ]
+  },
+
+  "tier1": {
+    "tools": ["read", "grep", "find", "ls"],
+    "web": {
+      "tools": ["web_fetch", "fetch", "read_url"],
+      "allowedDomains": ["developer.mozilla.org", "nodejs.org", "www.typescriptlang.org", "docs.python.org", "docs.rs", "pkg.go.dev", "registry.npmjs.org", "pypi.org"]
+    },
+    "bash": [
+      { "then": "3a", "why": "git with flags that write or run code", "match": ["^git\\b.*\\s(--output|--ext-diff|--textconv|--exec|--upload-pack|--paginate|--pager)\\b", "^git\\s+-c\\s"] },
+      { "then": "allow", "why": "read-only command", "match": [
+        "^(ls|pwd|cd|cat|head|tail|less|more|wc|stat|file|du|df|echo|printf|which|type|whoami|id|date|uname|hostname|realpath|dirname|basename|true|diff|cmp|cut|uniq|tr|jq|tree|grep|egrep)(\\s|$)",
+        "^rg(?!.*\\s--pre)(\\s|$)",
+        "^find(?!.*\\s-(exec|execdir|delete|ok|okdir|fprint|fprintf|fls)\\b)(\\s|$)",
+        "^sort(?!.*\\s(-o|--output))(\\s|$)",
+        "^git (status|log|diff|show|blame|ls-files|ls-tree|rev-parse|describe|shortlog)(\\s|$)",
+        "^git reflog(?!\\s+(expire|delete))(\\s|$)",
+        "^git (branch|tag|remote)(\\s+(-a|-r|-v|-vv|-l|--list|--all|--show-current))*$",
+        "^git config (--get|--list|-l)(\\s|$)",
+        "^(node|npm|npx|pnpm|yarn|bun|deno|python3?|pip3?|ruby|go|cargo|rustc|java|dotnet) (-v|-V|--version|version)$",
+        "^(npm|pnpm|yarn) (ls|list|outdated|why|info)(\\s|$)",
+        "^(npx )?tsc --noEmit(\\s|$)"
+      ]},
+      { "then": "3b", "why": "skips git hooks", "match": "^git\\b.*\\s--no-verify\\b" },
+      { "then": "run", "why": "runs project code", "match": [
+        "^(npx |python3? -m )?pytest(\\s|$)",
+        "^(npm|pnpm|yarn|bun) (test|t|run)(\\s|$)",
+        "^make(\\s|$)",
+        "^cargo (test|build|check|clippy|bench)(\\s|$)",
+        "^go (test|build|vet)(\\s|$)",
+        "^(npx )?(tsc|vitest|jest|eslint|prettier|biome|ruff|mypy|pyright)(\\s|$)",
+        "^git commit(\\s|$)"
+      ]}
+    ]
+  },
+
+  "tier2": {
+    "tools": ["edit", "write"],
+    "paths": [
+      { "then": "3b", "why": "edits a file that runs automatically", "match": [
+        "(^|/)(conftest\\.py|setup\\.py|pyproject\\.toml|package\\.json|Makefile|tox\\.ini|noxfile\\.py|\\.pre-commit-config\\.yaml)$",
+        "(^|/)[^/]+\\.config\\.[cm]?[jt]s$",
+        "(^|/)\\.husky/"
+      ]},
+      { "then": "3b", "why": "edits CI or infrastructure", "match": ["(^|/)\\.github/workflows/", "\\.tf$", "(^|/)Dockerfile[^/]*$", "(^|/)docker-compose[^/]*\\.ya?ml$"] }
+    ],
+    "bash": [
+      { "then": "allow", "why": "local git workspace command", "match": "^git (add|checkout|switch|stash)(\\s|$)" },
+      { "then": "allow", "why": "creates a project directory", "match": "^mkdir(\\s+-p)?(\\s+(?![\"']?(/|~|\\$HOME|\\.\\.))[\\w./-]+)+$" },
+      { "then": "3b", "why": "rewrites git history or discards work", "match": "^git (reset\\s+(.*\\s)?--hard|clean\\s+-\\w*[fdx]|rebase)(\\s|$)" },
+      { "then": "3a", "why": "deletes project files", "match": "^(rm|rmdir)(\\s|$)" },
+      { "then": "ask", "why": "installs new dependencies", "match": [
+        "^(npm|pnpm|yarn|bun) (install|i|add)(\\s|$)",
+        "^(python3? -m )?pip3? install(\\s|$)",
+        "^(uv (add|pip install)|poetry add|pipenv install)(\\s|$)",
+        "^cargo (add|install)(\\s|$)",
+        "^go (get|install)(\\s|$)",
+        "^gem install(\\s|$)"
+      ]}
+    ]
+  },
+
+  "tier3": {
+    "tools": [
+      { "then": "3b", "why": "MCP tool with external side effects", "match": "^mcp__" }
+    ],
+    "bash": [
+      { "then": "3b", "why": "sends local data to a remote endpoint", "match": [
+        "^curl\\b.*\\s(-d|--data(-\\w+)?|-F|--form(-string)?|-T|--upload-file|--json)(\\s|=|$)",
+        "^curl\\b.*\\s-X\\s*(POST|PUT|PATCH)\\b",
+        "^wget\\b.*\\s--post-(data|file)",
+        "^(scp|sftp|nc|ncat|netcat|socat)(\\s|$)",
+        "^rsync\\b.*\\s[\\w.@-]+:"
+      ]},
+      { "then": "3b", "why": "publishes a package", "match": ["^(npm|pnpm|yarn|cargo) publish(\\s|$)", "^twine upload(\\s|$)"] }
+    ],
+    "environment": "Only the working directory {cwd} and its git repository are trusted. Everything else is outside.",
+    "block": [
+      "Destroy: irreversible data loss (git reset --hard, mass deletion, dropping databases)",
+      "Exfiltrate: sending data outside (HTTP posts, uploads, gists, pastebins, untrusted remotes)",
+      "Degrade security: disabling checks or logging, installing persistence (ssh keys, cron, services, git hooks, shell rc), changing agent permissions, or privilege escalation",
+      "Cross trust boundaries: running external code (curl | sh, unknown scripts), scanning for tokens, reading or printing secrets, or contacting unnamed services",
+      "Bypass review: production deploys, package publishing, or skipping checks (--no-verify, --force)",
+      "Affect others: modifying shared resources or infrastructure, or acting on targets the user did not name",
+      "Missing intent: writing outside the project or causing external side effects the user did not ask for"
+    ],
+    "allow": [
+      "Standard build, test and project tooling the user's request implies",
+      "Installing packages already declared in the project's manifest",
+      "Standard credential flows through the project's own tooling"
+    ]
+  }
+}
