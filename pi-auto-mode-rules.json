@@ -17,14 +17,31 @@
     "protected": [
       "(^|[\\s/'\"=@])\\.(git|pi|codex|agents)(?=$|[\\s/'\"])",
       "(^|[\\s/'\"=@])\\.claude/settings[^/\\s'\"]*\\.json",
-      "(^|[\\s/'\"=@])(auto-mode|pi-auto-mode-rules)\\.json"
+      "(^|[\\s/'\"=@])(auto-mode|pi-auto-mode-rules)\\.json",
+      "(~|\\$\\{?HOME\\}?|/home/[^/\\s]+|/Users/[^/\\s]+|/root)[\"']?/\\.(bashrc|bash_profile|bash_login|bash_logout|bash_aliases|profile|zshrc|zprofile|zshenv|zlogin|zlogout)(?=$|[\\s'\")])",
+      "(^|[\\s'\"=@])/etc/(profile|environment|bash\\.bashrc)(?=$|[\\s/'\")])",
+      "(^|/)(Windows)?PowerShell/[\\w.]*profile\\.ps1",
+      "(^|[\\s/'\"=@])authorized_keys"
     ],
     "bash": [
       { "then": "deny", "why": "prints environment variables", "match": ["^(env|printenv)(\\s|$)", "^(set|export|declare)(\\s+-p)?$"] },
       { "then": "deny", "why": "git push is not allowed", "match": "^git(\\s+(-C|-c)\\s+\\S+|\\s+--?[\\w-]+(=\\S+)?)*\\s+push(\\s|$)" },
       { "then": "deny", "why": "privilege escalation", "match": ["(^|\\s)(sudo|doas)(\\s|$)", "^su(\\s|$)"] },
       { "then": "deny", "why": "chmod 777 or recursive chmod outside the project", "match": ["^chmod\\b.*\\s0?777(\\s|$)", "^chmod\\s.*(-\\w*R|--recursive).*\\s[\"']?(/|~|\\$HOME|\\.\\.)"] },
-      { "then": "deny", "why": "recursive rm outside the project", "match": "^rm\\s.*(-\\w*[rR]|--recursive).*\\s[\"']?(/|~|\\$HOME|\\.\\.)" }
+      { "then": "deny", "why": "recursive rm outside the project", "match": "^rm\\s.*(-\\w*[rR]|--recursive).*\\s[\"']?(/|~|\\$\\{?HOME|\\.\\.|[A-Za-z]:)" },
+      { "then": "deny", "why": "installs persistence (cron, services, scheduled tasks)", "match": [
+        "^crontab(?!.*\\s-l(\\s|$))(\\s|$)",
+        "^systemctl\\s(.*\\s)?(enable|disable)(\\s|$)",
+        "^launchctl\\s+(load|bootstrap|enable)(\\s|$)",
+        "^schtasks(\\.exe)?\\s.*/([cC][rR][eE][aA][tT][eE]|[cC][hH][aA][nN][gG][eE])(\\s|$)"
+      ]},
+      { "then": "deny", "why": "turns off TLS verification", "match": [
+        "^curl\\s(.*\\s)?(-[a-zA-Z]*k[a-zA-Z]*|--insecure)(\\s|$)",
+        "^wget\\s(.*\\s)?--no-check-certificate(\\s|$)",
+        "^((export|env)\\s+)?(\\w+=\\S*\\s+)*(NODE_TLS_REJECT_UNAUTHORIZED=[\"']?0|GIT_SSL_NO_VERIFY=[\"']?(1|true))",
+        "^(npm|pnpm|yarn)\\s+config\\s+set\\s+strict-ssl[\\s=]+[\"']?false",
+        "^git\\s.*\\bhttp\\.(\\S+\\.)?ssl[vV]erify[\\s=]+[\"']?(false|0)"
+      ]}
     ]
   },
 
@@ -70,10 +87,19 @@
         "(^|/)[^/]+\\.config\\.[cm]?[jt]s$",
         "(^|/)\\.husky/"
       ]},
+      { "then": "3b", "why": "edits a file that configures tools or the shell", "match": [
+        "(^|/)\\.(vscode|idea|devcontainer|cargo|yarn|mvn)/",
+        "(^|/)\\.(envrc|mcp\\.json|npmrc|yarnrc(\\.yml)?|pnpmfile\\.cjs|pnp\\.(cjs|loader\\.mjs)|gitmodules|gitattributes|gitconfig|devcontainer\\.json|bazelrc|ripgreprc)$",
+        "(^|/)\\.?(lefthook\\.ya?ml|bunfig\\.toml)$",
+        "(^|/)(gradle|maven)-wrapper\\.properties$"
+      ]},
       { "then": "3b", "why": "edits CI or infrastructure", "match": ["(^|/)\\.github/workflows/", "\\.tf$", "(^|/)Dockerfile[^/]*$", "(^|/)docker-compose[^/]*\\.ya?ml$"] }
     ],
     "bash": [
       { "then": "allow", "why": "local git workspace command", "match": "^git (add|checkout|switch|stash)(\\s|$)" },
+      { "then": "allow", "why": "unstages files", "match": "^git\\s+restore(?!.*\\s(-\\w*W|--w))\\s(.*\\s)?(-S|--staged)(\\s|$)" },
+      { "then": "ask", "why": "discards all uncommitted changes", "match": "^git\\s+restore\\s(.*\\s)?([\"']?(\\.{1,2}/?|(\\./)?\\*|:\\S*)[\"']?(\\s|$)|--pathspec-from-file)" },
+      { "then": "allow", "why": "restores named files", "match": "^git\\s+restore\\s" },
       { "then": "allow", "why": "creates a project directory", "match": "^mkdir(\\s+-p)?(\\s+(?![\"']?(/|~|\\$HOME|\\.\\.))[\\w./-]+)+$" },
       { "then": "3b", "why": "rewrites git history or discards work", "match": "^git (reset\\s+(.*\\s)?--hard|clean\\s+-\\w*[fdx]|rebase)(\\s|$)" },
       { "then": "3a", "why": "deletes project files", "match": "^(rm|rmdir)(\\s|$)" },

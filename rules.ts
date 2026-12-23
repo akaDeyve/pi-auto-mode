@@ -13,7 +13,7 @@
 
 import { readFileSync } from "node:fs";
 import { homedir } from "node:os";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { isAbsolute, join, relative, resolve, sep } from "node:path";
 
 export type Decision = "allow" | "3a" | "3b" | "ask" | "deny";
 export type Verdict = { then: Decision; why: string; run?: boolean };
@@ -29,10 +29,10 @@ const CODE_EXECUTION_SAMPLES = ["sh", "bash -c x", "sh -c x", "python x.py", "py
 export function loadRules(file: string) {
 	const json = JSON.parse(readFileSync(file, "utf8"));
 	const dropped: string[] = [];
-	const rules = (specs: RuleSpec[] = []): Rule[] =>
+	const rules = (specs: RuleSpec[] = [], flags = ""): Rule[] =>
 		specs.map((spec) => ({
 			...spec,
-			match: [spec.match].flat().map((source) => new RegExp(source)).filter((re) => {
+			match: [spec.match].flat().map((source) => new RegExp(source, flags)).filter((re) => {
 				const unsafe = spec.then === "allow" && CODE_EXECUTION_SAMPLES.some((sample) => re.test(sample));
 				if (unsafe) dropped.push(re.source);
 				return !unsafe;
@@ -42,13 +42,14 @@ export function loadRules(file: string) {
 		limits: json.limits as { consecutive: number; total: number },
 		stage3b: json.stage3b !== false,
 		maxDiffLines: (json.maxDiffLines as number) ?? 300,
-		secrets: (json.tier0.secrets as string[]).map((source) => new RegExp(source)),
-		protected: (json.tier0.protected as string[]).map((source) => new RegExp(source)),
+		// Paths ignore case: Windows and macOS open .ENV and .env as the same file.
+		secrets: (json.tier0.secrets as string[]).map((source) => new RegExp(source, "i")),
+		protected: (json.tier0.protected as string[]).map((source) => new RegExp(source, "i")),
 		readTools: json.tier1.tools as string[],
 		webTools: json.tier1.web.tools as string[],
 		allowedDomains: json.tier1.web.allowedDomains as string[],
 		writeTools: json.tier2.tools as string[],
-		paths: rules(json.tier2.paths),
+		paths: rules(json.tier2.paths, "i"),
 		bash: rules([...json.tier0.bash, ...json.tier1.bash, ...json.tier2.bash, ...json.tier3.bash]),
 		tools: rules(json.tier3.tools),
 		classifier: json.tier3 as { environment: string; block: string[]; allow: string[] },
@@ -67,7 +68,7 @@ export function evaluate(
 	if (tool === "bash") return checkBash(R, String(input.command ?? ""), cwd, unchecked);
 	if (R.readTools.includes(tool)) {
 		const targets = [input.path, input.glob, tool === "find" ? input.pattern : undefined];
-		const secret = targets.some((t) => typeof t === "string" && (isSecret(R, t) || isSecret(R, resolvePath(t, cwd))));
+		const secret = targets.some((t) => typeof t === "string" && (isSecret(R, slashes(t)) || isSecret(R, slashes(resolvePath(t, cwd)))));
 		return secret ? { then: "deny", why: "reads secrets" } : { then: "allow", why: "read" };
 	}
 	if (R.writeTools.includes(tool)) return checkWrite(R, String(input.path ?? ""), cwd, unchecked);
@@ -78,7 +79,7 @@ export function evaluate(
 
 function checkBash(R: Rules, command: string, cwd: string, unchecked: Map<string, string>): Verdict {
 	// Paths inside the project become relative, so "outside the project" rules only see real outside paths.
-	const cmd = command.replace(new RegExp(`${escape(cwd)}(?=$|[/\\s'"])`, "g"), ".");
+	const cmd = drivePaths(command).replace(new RegExp(`${escape(slashes(cwd))}(?=$|[/\\s'"])`, "g"), ".");
 	if (isSecret(R, cmd)) return { then: "deny", why: "reads secrets" };
 
 	const masked = cmd.replace(/'[^']*'|"(?:\\.|[^"\\])*"/g, (quoted) => quoted.replace(/[|;&<>\n]/g, " "));
@@ -95,11 +96,14 @@ function checkBash(R: Rules, command: string, cwd: string, unchecked: Map<string
 }
 
 function checkWrite(R: Rules, raw: string, cwd: string, unchecked: Map<string, string>): Verdict {
-	const file = resolvePath(raw, cwd);
-	const rel = relative(cwd, file);
+	const target = resolvePath(raw, cwd);
+	const outside = relative(cwd, target);
+	// The rules are written with forward slashes, Windows resolves paths with backslashes.
+	const file = slashes(target);
+	const rel = slashes(outside);
 	if (isSecret(R, file)) return { then: "deny", why: "touches secrets" };
 	if (R.protected.some((re) => re.test(file))) return { then: "deny", why: "writes a protected path" };
-	if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) return { then: "3b", why: "writes outside the project" };
+	if (rel === "" || rel.startsWith("..") || isAbsolute(outside)) return { then: "3b", why: "writes outside the project" };
 	return first(R.paths, rel, unchecked, R) ?? { then: "allow", why: "project edit" };
 }
 
@@ -140,6 +144,9 @@ export function resolvePath(raw: string, cwd: string): string {
 	return resolve(cwd, bare === "~" || bare.startsWith("~/") ? join(homedir(), bare.slice(1)) : bare);
 }
 
+const slashes = (path: string) => (sep === "\\" ? path.replace(/\\/g, "/") : path);
+/** C:\dir\file inside a command becomes C:/dir/file. Other backslashes are shell or regex escapes. */
+const drivePaths = (command: string) => command.replace(/\b[A-Za-z]:\\[^\s'"]*/g, (path) => path.replace(/\\+/g, "/"));
 const isSecret = (R: Rules, text: string) => R.secrets.some((re) => re.test(text));
 const escape = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 const merge = (a: Verdict, b: Verdict): Verdict => ({
